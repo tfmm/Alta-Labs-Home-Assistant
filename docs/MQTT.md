@@ -118,3 +118,33 @@ version). The publish runs in the executor (paho's `publish` is sync).
   as long as each one carries a valid token path.
 - Anything rc≠0 on connect that isn't 5 is logged and left alone — don't
   renew for those; the token isn't the problem.
+## 7. On-prem controller broker
+
+The on-prem controller serves its own broker at `wss://<controller>/mqtt`
+(self-signed cert). It is the only source of live client data there:
+`POST sites/stats` returns `{}` and `site/state` client rows are config only.
+
+Differences from the cloud:
+
+| | Cloud | On-prem |
+|---|---|---|
+| Authorizer | `DeviceAuth-prod` | `DeviceAuth-local` |
+| `token` param | Cognito id token | token from `POST /api/account/login` |
+| WS subprotocol | `mqtt` | `mqttv3.1` (as the web UI sends) |
+| lz4 | block | frame (the C package is used when importable; a built-in
+  pure-python decoder covers musl/alpine installs where no wheel exists) |
+| Extra topics | none | `site/<site>`, `stat/<site>/#`, `rx/<site>/#` |
+
+Devices push nothing until asked. Publishing `^{"stats":N}` to
+`site/<site>/<device mid>` makes that device send one message per second for
+N seconds on `stat/<site>/<mid>`. The client asks for 5s every 60s.
+
+Each message is `$` + an lz4 frame of JSON shaped like a `sites/stats`
+historical row: `id`, `period`, `ts`, `vaps[].stas[]` (`id`, `ip`, `sig`),
+`wired[]` (`id`, `p`, `ip`, `uplink`). Rows with `period` other than
+`seconds` are rollups and are ignored.
+
+`site/<site>` carries a config snapshot that includes secrets (RADIUS and VPN
+keys), so never log raw payloads.
+
+Firmware installs stay on REST for on-prem controllers.

@@ -170,7 +170,12 @@ class AltaDeviceUpdate(AltaEntity, UpdateEntity):
         # never reaches the device. Stale (or absent) push -> REST route.
         silent = self.coordinator.mqtt_silent_secs
         published = None
-        if mqtt is not None and mqtt.connected and (silent is None or silent <= MQTT_STALE_SECS):
+        if (
+            mqtt is not None
+            and mqtt.connected
+            and getattr(mqtt, "publishes_firmware", True)
+            and (silent is None or silent <= MQTT_STALE_SECS)
+        ):
             published = await self._async_install_mqtt(device_id, model, target_version, mqtt)
         if published is not True:
             await self._async_install_rest(device, target_version)

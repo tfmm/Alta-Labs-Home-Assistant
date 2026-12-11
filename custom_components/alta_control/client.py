@@ -5,7 +5,7 @@ Everything above this file (coordinator, entities) only ever sees the
 controller (manage.alta.inc: Cognito SRP login, REST under /api/ with a
 Token header, MQTT over wss for the pushy stuff) and the on-prem Alta
 Control controller (same REST surface under its own /api/, self-signed
-cert, local account auth instead of Cognito, no mqtt push channel).
+cert, local account auth instead of Cognito, its own mqtt broker at /mqtt).
 """
 
 from __future__ import annotations
@@ -14,6 +14,7 @@ import asyncio
 import json
 import logging
 import random
+import ssl
 import string
 import time
 import urllib.parse
@@ -37,6 +38,18 @@ from .const import (
 _LOGGER = logging.getLogger(__name__)
 
 API_TIMEOUT = 30
+
+# on-prem broker: devices only push stats when a viewer asks. each request
+# buys LOCAL_STATS_DURATION seconds of one message per second per device.
+LOCAL_MQTT_AUTHORIZER = "DeviceAuth-local"
+LOCAL_MQTT_VERSION = "1411cce1"  # what the controller's web UI sends
+LOCAL_MQTT_SUBPROTOCOL = "mqttv3.1"
+LOCAL_MQTT_KEEPALIVE = 30  # the local broker drops the socket at 60s
+LOCAL_STATS_REQUEST_INTERVAL = 60
+LOCAL_STATS_DURATION = 5
+
+_LZ4_FRAME_MAGIC = b"\x04\x22\x4d\x18"
+_LZ4_MAX_SIZE = 1024 * 1024
 
 
 class AltaAuthError(HomeAssistantError):
@@ -745,9 +758,9 @@ class AltaLocalClient:
     a self-signed cert (so we hold our own session with ssl_verify off,
     never the shared HA session), and auth is the local account the
     controller created at setup. You log in with username + password, it
-    hands back a token, same Token header from there. No mqtt push
-    channel on the local box, so it's poll-only and async_start_mqtt is
-    a no-op the coordinator tolerates.
+    hands back a token, same Token header from there. The box runs its
+    own mqtt broker, and it is the only source of live client data: here
+    sites/stats answers {} and site/state client rows are config only.
     """
 
     def __init__(
@@ -763,11 +776,13 @@ class AltaLocalClient:
         self._password = password
         self._token: str | None = None
         self._session: aiohttp.ClientSession | None = None
+        # opaque device mids from the last poll, the addresses for stats requests
+        self._device_mids: list[str] = []
 
     # -- auth --
 
     async def async_login(self) -> None:
-        """POST /api/login with the local account, keep the token."""
+        """POST /api/account/login with the local account, keep the token."""
         body = await self._raw_api(
             "POST", "account/login", json={"email": self._username, "password": self._password}
         )
@@ -957,11 +972,13 @@ class AltaLocalClient:
                 },
             )
 
+        self._device_mids = [str(d["mid"]) for d in devices if d.get("mid")]
+
         return {
             "site_id": site_id,
             "site_name": site_name,
             "devices": devices,
-            # local has no mqtt feed, known clients come from the poll
+            # config rows only; ip/signal/parent arrive over mqtt
             "clients": state.get("clients", []) or [],
             "state": state,
             "ssids": ssids,
@@ -1013,11 +1030,46 @@ class AltaLocalClient:
         self,
         site_id: str,
         on_message: Callable[[str, dict | None], None],
-    ) -> None:
-        """Local controllers have no mqtt push channel. Poll-only; the
-        coordinator tolerates a None mqtt handle already."""
-        _LOGGER.debug("local controller: no mqtt push, staying poll-only")
-        return None
+    ) -> AltaMQTTClient:
+        """Connect to the controller's own broker (same cert caveat as REST)."""
+        token = await self._ensure_token()
+        url = urllib.parse.urlsplit(self._base_url)
+        secure = url.scheme == "https"
+        mqtt = AltaMQTTClient(
+            site_id,
+            token,
+            on_message,
+            token_renew=self._async_new_token,
+            host=url.hostname,
+            port=url.port or (443 if secure else 80),
+            path=f"{url.path}/mqtt",
+            tls=secure,
+            tls_verify=False,
+            authorizer=LOCAL_MQTT_AUTHORIZER,
+            version=LOCAL_MQTT_VERSION,
+            subprotocol=LOCAL_MQTT_SUBPROTOCOL,
+            keepalive=LOCAL_MQTT_KEEPALIVE,
+            extra_topics=(f"site/{site_id}", f"stat/{site_id}/#", f"rx/{site_id}/#"),
+            stats_targets=lambda: self._device_mids,
+            # the firmware publish is only proven against the cloud;
+            # on-prem installs stay on REST device/update
+            publishes_firmware=False,
+        )
+        await mqtt.async_start(self.hass)
+        return mqtt
+
+    async def _async_new_token(self) -> str:
+        """Fresh login, for when the broker refuses the current token."""
+        await self.async_login()
+        return self._token
+
+
+def _unverified_ssl_context() -> ssl.SSLContext:
+    """For the on-prem controller's self-signed cert."""
+    context = ssl.create_default_context()
+    context.check_hostname = False
+    context.verify_mode = ssl.CERT_NONE
+    return context
 
 
 def _random_client_id() -> str:
@@ -1026,11 +1078,12 @@ def _random_client_id() -> str:
 
 
 class AltaMQTTClient:
-    """MQTT over websockets to the cloud broker, for device push.
+    """MQTT over websockets to the cloud or on-prem broker, for device push.
 
-    Auth is via the id token in the websocket URL (an AWS IoT custom
-    authorizer), not the mqtt username/password. Messages are ^-prefixed
-    json, sometimes $-prefixed lz4 blocks.
+    Auth is via the token in the websocket URL (a custom authorizer), not
+    the mqtt username/password. Messages are json, optionally ^-prefixed,
+    or $-prefixed lz4 (blocks from the cloud, frames from on-prem). The
+    keyword defaults are the cloud broker's.
 
     Reconnect/auth behavior (probed against the live broker Oct 2026):
     - The authorizer accepts the Cognito *id* token (rc=0) and rejects the
@@ -1048,8 +1101,34 @@ class AltaMQTTClient:
         token: str,
         on_message: Callable[[str, dict | None], None],
         token_renew: Callable[[], Awaitable[str]] | None = None,
+        *,
+        host: str = MQTT_BROKER,
+        port: int = MQTT_PORT,
+        path: str = "/mqtt",
+        tls: bool = True,
+        tls_verify: bool = True,
+        authorizer: str = "DeviceAuth-prod",
+        version: str = "1.0",
+        subprotocol: str | None = None,
+        keepalive: int = 60,
+        extra_topics: tuple[str, ...] = (),
+        stats_targets: Callable[[], list[str]] | None = None,
+        publishes_firmware: bool = True,
     ) -> None:
         self.site_id = site_id
+        self._host = host
+        self._port = port
+        self._path = path
+        self._tls = tls
+        self._tls_verify = tls_verify
+        self._authorizer = authorizer
+        self._version = version
+        self._subprotocol = subprotocol
+        self._keepalive = keepalive
+        self._extra_topics = extra_topics
+        self._stats_targets = stats_targets
+        self._stats_task: asyncio.Task | None = None
+        self.publishes_firmware = publishes_firmware
         self._token = token
         self._on_message_cb = on_message
         self._token_renew = token_renew
@@ -1065,15 +1144,24 @@ class AltaMQTTClient:
         token = urllib.parse.quote(self._token, safe="")
         self._seq += 1
         return (
-            "/mqtt"
-            f"?x-amz-customauthorizer-name=DeviceAuth-prod"
+            f"{self._path}"
+            f"?x-amz-customauthorizer-name={self._authorizer}"
             f"&token={token}"
             f"&site={self.site_id}"
             f"&fe=web"
-            f"&version=1.0"
+            f"&version={self._version}"
             f"&ts={int(time.time() * 1000)}"
             f"&seq={self._seq}"
         )
+
+    def _set_ws_options(self, client) -> None:
+        """(Re)build the websocket path, keeping the subprotocol override."""
+        options: dict[str, Any] = {"path": self._build_path()}
+        if self._subprotocol:
+            # paho's own header is spelled exactly this way; any other
+            # casing would send both
+            options["headers"] = {"Sec-Websocket-Protocol": self._subprotocol}
+        client.ws_set_options(**options)
 
     async def async_start(self, hass: HomeAssistant) -> None:
         """Connect and subscribe. Best effort: mqtt problems shouldn't take
@@ -1095,21 +1183,52 @@ class AltaMQTTClient:
         client.on_connect = self._on_connect
         client.on_disconnect = self._on_disconnect
         client.on_message = self._on_message
-        client.ws_set_options(path=self._build_path())
+        self._set_ws_options(client)
         # paho's tls_set() loads the OS default CA bundle synchronously
         # (ssl.load_default_certs) and would block the event loop for the
         # full duration. Do it in the executor instead.
-        await hass.async_add_executor_job(client.tls_set)
+        if self._tls and self._tls_verify:
+            await hass.async_add_executor_job(client.tls_set)
+        elif self._tls:
+            client.tls_set_context(
+                await hass.async_add_executor_job(_unverified_ssl_context)
+            )
         self._client = client
 
         try:
-            await hass.async_add_executor_job(client.connect, MQTT_BROKER, MQTT_PORT, 60)
+            await hass.async_add_executor_job(
+                client.connect, self._host, self._port, self._keepalive
+            )
             client.loop_start()
         except Exception as err:  # noqa: BLE001 - push is best effort
             _LOGGER.warning("mqtt connect failed, continuing without push: %s", err)
 
+        if self._stats_targets is not None:
+            self._stats_task = hass.async_create_background_task(
+                self._async_stats_loop(), "alta_control stats requests"
+            )
+
+    async def _async_stats_loop(self) -> None:
+        """Keep asking the devices for stats; they go quiet otherwise."""
+        while True:
+            await asyncio.sleep(LOCAL_STATS_REQUEST_INTERVAL)
+            self.request_stats()
+
+    def request_stats(self) -> None:
+        """Ask each device for a short burst of stats, as the web UI does."""
+        if self._stats_targets is None or not self.connected:
+            return
+        for mid in self._stats_targets():
+            self._client.publish(
+                f"site/{self.site_id}/{mid}",
+                f'^{{"stats":{LOCAL_STATS_DURATION}}}',
+            )
+
     async def async_stop(self) -> None:
         """Disconnect cleanly."""
+        if self._stats_task is not None:
+            self._stats_task.cancel()
+            self._stats_task = None
         if self._client is None:
             return
         try:
@@ -1125,7 +1244,7 @@ class AltaMQTTClient:
         at connect time so a reconnect picks it up."""
         self._token = token
         if self._client is not None:
-            self._client.ws_set_options(path=self._build_path())
+            self._set_ws_options(self._client)
             self._client.reconnect()
 
     async def async_nudge_reconnect(self) -> None:
@@ -1152,11 +1271,12 @@ class AltaMQTTClient:
         _LOGGER.warning("alta_control mqtt: broker silent, forcing reconnect")
         client = self._client
         try:
-            client.ws_set_options(path=self._build_path())
+            self._set_ws_options(client)
             client.disconnect()
             loop = asyncio.get_running_loop()
             await loop.run_in_executor(
-                None, lambda: client.connect(MQTT_BROKER, MQTT_PORT, 60)
+                None,
+                lambda: client.connect(self._host, self._port, self._keepalive),
             )
         except Exception as err:  # noqa: BLE001 - push is best effort
             _LOGGER.warning("mqtt force-reconnect failed: %s", err)
@@ -1170,8 +1290,10 @@ class AltaMQTTClient:
                 f"viewer/{self.client_id}",
                 f"site/{self.site_id}/{self.client_id}",
                 f"site/{self.site_id}/{self.client_id}/#",
+                *self._extra_topics,
             ):
                 client.subscribe(topic)
+            self.request_stats()
         elif rc == 5 and self._token_renew is not None:
             # id token expired; mint a fresh one and reconnect with a
             # rebuilt websocket path. Rate-limited to one renewal/60s so a
@@ -1220,7 +1342,7 @@ class AltaMQTTClient:
             return
 
         try:
-            if data[0] == 0x24:  # lz4 block, common for big stats payloads
+            if data[0] == 0x24:  # lz4, common for stats payloads
                 data = _lz4_decompress(data[1:])
             payload = json.loads(data.decode("utf-8"))
         except (ValueError, UnicodeDecodeError, ImportError):
@@ -1252,11 +1374,168 @@ class AltaMQTTClient:
         # If paho returned a synchronous error code, surface it now.
         if info.rc != 0:
             raise RuntimeError(f"mqtt publish rc={info.rc}")
+def _lz4_expand_block(data: bytes, pos: int, out: bytearray, cap: int) -> int:
+    """Expand one raw lz4 block starting at ``data[pos:`` into ``out``.
+
+    Pure python, byte-wise overlap copies so a 1-byte offset repeats
+    cleanly, and offsets may reach INTO ``out`` (linked frames lean on
+    the previous block's history). Returns the position after the final
+    sequence. Raises ValueError on junk or past ``cap``."""
+    end = len(data)
+    while pos < end:
+        token = data[pos]
+        pos += 1
+        # literal length: 4-bit value, 15 means more 0xFF bytes follow
+        lit_len = token >> 4
+        if lit_len == 15:
+            while True:
+                if pos >= end:
+                    raise ValueError("truncated lz4 literal length")
+                extra = data[pos]
+                pos += 1
+                lit_len += extra
+                if extra != 0xFF:
+                    break
+        if pos + lit_len > end:
+            raise ValueError("truncated lz4 literals")
+        for byte in data[pos:pos + lit_len]:
+            out.append(byte)
+        pos += lit_len
+        if len(out) > cap:
+            raise ValueError("lz4 output exceeds cap")
+        if pos >= end:
+            # last sequence of the block: literals only
+            break
+        # match: 2-byte little-endian offset, nonzero, within history
+        if pos + 2 > end:
+            raise ValueError("truncated lz4 match offset")
+        offset = data[pos] | (data[pos + 1] << 8)
+        pos += 2
+        if offset == 0 or offset > len(out):
+            raise ValueError("bad lz4 match offset")
+        match_len = (token & 0x0F) + 4
+        if token & 0x0F == 15:
+            while True:
+                if pos >= end:
+                    raise ValueError("truncated lz4 match length")
+                extra = data[pos]
+                pos += 1
+                match_len += extra
+                if extra != 0xFF:
+                    break
+        start = len(out) - offset
+        for _ in range(match_len):
+            out.append(out[start])
+            start += 1
+        if len(out) > cap:
+            raise ValueError("lz4 output exceeds cap")
+    return pos
 
 
-def _lz4_decompress(data: bytes) -> bytes:
-    try:
-        import lz4.block
-    except ImportError:
-        raise  # caller catches this and skips the frame
-    return lz4.block.decompress(data, uncompressed_size=1024 * 1024)
+def _lz4_frame_expand(data: bytes, cap: int = _LZ4_MAX_SIZE) -> bytes:
+    """Expand one lz4 frame (magic 0x184D2204), pure python.
+
+    Blocks may be linked (matches reaching into previous blocks) - very
+    common on real payloads - so a single running output holds history.
+    Handles compressed and stored blocks, skipped block/content
+    checksums (not verified - corruption surfaces as a bad decode),
+    optional content size and dictionary id, and skippable frames.
+    Raises ValueError on anything else."""
+    # skippable frames (magic 0x184D2A50..5F): hop them, keep scanning
+    while len(data) >= 4 and data[0] == 0x50 and data[1] == 0x2A and data[2] == 0x4D and 0x18 <= data[3] <= 0x18 + 15:
+        # skippable header: magic (4) + declared payload size (4)
+        size = int.from_bytes(data[4:8], "little")
+        if 8 + size > len(data):
+            raise ValueError("skippable frame larger than the message")
+        data = data[8 + size:]
+        if not data.startswith(_LZ4_FRAME_MAGIC):
+            raise ValueError("skippable frame present, no data frame after it")
+        data = data[4:]
+    if data.startswith(_LZ4_FRAME_MAGIC):
+        data = data[4:]
+    else:
+        raise ValueError("not an lz4 frame")
+    if len(data) < 3:
+        raise ValueError("truncated lz4 frame header")
+    flg = data[0]
+    if flg >> 6 != 0b01:
+        raise ValueError("unsupported lz4 frame version")
+    block_checksum = bool(flg & 0x10)
+    content_size = bool(flg & 0x08)
+    dict_id = bool(flg & 0x02)
+    data = data[2:]  # BD byte: we ignore the declared max block size
+    if content_size:
+        if len(data) < 8:
+            raise ValueError("truncated lz4 frame header")
+        data = data[8:]
+    if dict_id:
+        if len(data) < 4:
+            raise ValueError("truncated lz4 frame header")
+        data = data[4:]
+    if len(data) < 1:
+        raise ValueError("truncated lz4 frame header")
+    data = data[1:]  # header checksum (not verified)
+    out = bytearray()
+    while True:
+        if len(data) < 4:
+            raise ValueError("truncated lz4 frame block")
+        blk = int.from_bytes(data[:4], "little")
+        data = data[4:]
+        if blk == 0:
+            break  # end mark; a content checksum may follow - ignore it
+        if blk & 0x8000_0000:
+            raw_end = blk ^ 0x8000_0000
+            if raw_end > len(data):
+                raise ValueError("truncated lz4 stored block")
+            out += data[:raw_end]
+            data = data[raw_end:]
+        else:
+            if blk > len(data):
+                raise ValueError("truncated lz4 block")
+            _lz4_expand_block(data[:blk], 0, out, cap)
+            data = data[blk:]
+        if len(out) > cap:
+            raise ValueError("lz4 output exceeds cap")
+        if block_checksum:
+            data = data[4:]
+    return bytes(out)
+
+def _lz4_decompress(data: bytes, allow_c: bool = True) -> bytes:
+    """Inflate an lz4 frame (on-prem) or raw block (cloud), size-capped.
+
+    Uses the C lz4 package when it is importable; otherwise a built-in
+    pure-python decoder takes over, so alpine/musl installs - where lz4
+    ships no wheel - still decode every payload. Raises ValueError on
+    junk so the caller skips the message."""
+    if data.startswith(_LZ4_FRAME_MAGIC):
+        if allow_c:
+            try:
+                import lz4.frame
+
+                decoded = lz4.frame.LZ4FrameDecompressor().decompress(
+                    data, max_length=_LZ4_MAX_SIZE
+                )
+                # max_length truncates silently - a payload at the cap is
+                # garbage for us (real rows are tiny), so treat it as one
+                if len(decoded) >= _LZ4_MAX_SIZE:
+                    raise ValueError("lz4 output exceeds cap")
+                return decoded
+            except ImportError:
+                pass
+            except ValueError:
+                raise
+            except Exception as err:  # noqa: BLE001 - lz4 raises its own types
+                raise ValueError("bad lz4 payload") from err
+        return _lz4_frame_expand(data)
+    if allow_c:
+        try:
+            import lz4.block
+
+            return lz4.block.decompress(data, uncompressed_size=_LZ4_MAX_SIZE)
+        except ImportError:
+            pass
+        except Exception as err:  # noqa: BLE001 - lz4 raises its own types
+            raise ValueError("bad lz4 payload") from err
+    out = bytearray()
+    _lz4_expand_block(data, 0, out, _LZ4_MAX_SIZE)
+    return bytes(out)

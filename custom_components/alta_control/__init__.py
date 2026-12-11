@@ -101,6 +101,10 @@ class AltaCoordinator(DataUpdateCoordinator[dict]):
         # forces a reconnect (the "rc=0 but silent" dead-presence mode).
         self._mqtt_last_rx: float | None = None
         self._mqtt_nudged_at: float = 0.0
+        # set once a stat/ row arrives (on-prem broker only). those rows
+        # are the sole live source there, so they also own signal and
+        # wired/wireless on configured clients.
+        self._stat_feed = False
         # refresh-token persistence so a restart renews instead of SRP-
         # rotating a perfectly good token (rotations are what killed the
         # sibling-integration setup). the Store itself is created after
@@ -241,6 +245,12 @@ class AltaCoordinator(DataUpdateCoordinator[dict]):
         if not payload or not isinstance(payload, dict):
             return
         self._mqtt_last_rx = self._clock()
+        if topic.startswith("rx/"):  # remote terminal traffic, not ours
+            return
+        if topic.startswith("stat/"):
+            if self._ingest_stat_row(payload):
+                self.hass.async_create_task(self.async_request_refresh())
+            return
         added = self._ingest_presence(topic, payload)
         stats_landed = self._ingest_mqtt_stats(topic, payload)
         if stats_landed:
@@ -385,14 +395,46 @@ class AltaCoordinator(DataUpdateCoordinator[dict]):
                 hists.append(hist)
         if not hists:
             return False
+        self._replace_stats_blob(dev, hists)
+        _LOGGER.debug("mqtt stats: folded device %s (%d tables)", dev, len(hists))
+        return True
+
+    def _ingest_stat_row(self, payload: dict) -> bool:
+        """Fold one stat/<site>/<mid> message (on-prem broker).
+
+        Unlike the cloud push, the body already is a sites/stats historical
+        row ({id, period, ts, vaps: [...], wired: [...]}), so it only needs
+        wrapping in a blob. Only the per-second rows are live; the broker
+        also sends rollups for longer periods.
+        """
+        if payload.get("period") != "seconds":
+            return False
+        dev = normalize_mac(payload.get("id"))
+        vaps = payload.get("vaps")
+        wired = payload.get("wired")
+        if not dev or not (isinstance(vaps, list) or isinstance(wired, list)):
+            return False
+        self._stat_feed = True
+        self._replace_stats_blob(
+            dev,
+            [
+                {
+                    "ts": payload.get("ts"),
+                    "vaps": vaps if isinstance(vaps, list) else [],
+                    "wired": wired if isinstance(wired, list) else [],
+                }
+            ],
+        )
+        return True
+
+    def _replace_stats_blob(self, dev: str, hists: list[dict]) -> None:
+        """Swap in a device's rows, whatever key its old blob hides under."""
         for blob_key, blob in list(self._last_stats_payload.items()):
             if isinstance(blob, dict) and (
                 normalize_mac(blob.get("id")) or blob.get("id")
             ) == dev:
                 del self._last_stats_payload[blob_key]
         self._last_stats_payload[dev] = {"id": dev, "historical": hists}
-        _LOGGER.debug("mqtt stats: folded device %s (%d tables)", dev, len(hists))
-        return True
 
     def _mqtt_entry_to_hist(self, dev: str, entry: dict) -> dict | None:
         """One mqtt per-device entry -> one sites/stats historical row
@@ -682,6 +724,14 @@ class AltaCoordinator(DataUpdateCoordinator[dict]):
                         # without this the "Connected via" sensor drops the
                         # port for every client the config table knows
                         config_row["_port"] = live["_port"]
+                if self._stat_feed and live.get("_via_direct"):
+                    config_row["wired"] = live["wired"]
+                    if live["wired"]:
+                        config_row.pop("_sig", None)
+                    else:
+                        config_row.pop("_port", None)
+                        if live.get("_sig") is not None:
+                            config_row["_sig"] = live["_sig"]
                 if live.get("ip"):
                     config_row["ip"] = live["ip"]
                 if live.get("name") and not config_row.get("name"):
