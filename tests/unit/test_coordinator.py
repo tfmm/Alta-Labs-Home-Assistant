@@ -268,10 +268,11 @@ async def test_retention_prunes_stale_away_client(make_co):
     assert stamped["_disconnected"] is True
     assert stamped["_last_seen"] >= now
 
-    # connected: kept, its stale _last_seen untouched by the prune
+    # connected: kept; a connected client is active by definition, so the
+    # ingest re-stamps its last-seen to now (the user's stated semantics)
     live = data["known_clients"]["112233445566"]
     assert live["_disconnected"] is False
-    assert live["_last_seen"] == old
+    assert live["_last_seen"] >= now
 
 
 async def test_retention_zero_never_prunes(make_co):

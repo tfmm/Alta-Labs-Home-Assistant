@@ -15,6 +15,13 @@ CONF_CONTROLLER_TYPE = "controller_type"
 CONF_LOCAL_BASE_URL = "local_base_url"
 CONF_USERNAME = "username"  # same key name homeassistant.const uses
 
+# secondfactor flow: the config form key for the login code, and the entry
+# data key that carries the refresh token minted by an MFA login from the
+# config flow into async_setup_entry (setup persists it into .storage and
+# seeds the client from it, so the hosted first login is never re-asked)
+CONF_MFA_CODE = "mfa_code"
+CONF_MFA_REFRESH_TOKEN = "mfa_refresh_token"
+
 # polling interval for the REST side. presence moves via mqtt push;
 # the poll is the slow stuff (site state, site list, ssids, filters).
 # sites/stats - the only REST call that is actually time sensitive (the

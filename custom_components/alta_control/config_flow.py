@@ -16,13 +16,16 @@ from homeassistant import config_entries
 from homeassistant.const import CONF_EMAIL, CONF_PASSWORD, CONF_USERNAME
 from homeassistant.core import callback
 from homeassistant.data_entry_flow import FlowResult
+from homeassistant.helpers.storage import Store
 
-from .client import AltaAuthError, AltaConnectionError
+from .client import AltaAuthError, AltaConnectionError, AltaMFARequired
 from .const import (
     CONF_CLIENT_RETENTION_DAYS,
     CONF_CONTROLLER_TYPE,
     CONF_LED_SELECTS,
     CONF_LOCAL_BASE_URL,
+    CONF_MFA_CODE,
+    CONF_MFA_REFRESH_TOKEN,
     CONF_POLL_INTERVAL,
     CONF_SITE_ID,
     CONF_STATS_INTERVAL,
@@ -113,6 +116,13 @@ class AltaControlConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         self._local_password: str | None = None
         self._sites: list[dict] = []
         self._reauth_entry: config_entries.ConfigEntry | None = None
+        # MFA state: the challenge Cognito handed back on the paused login,
+        # and (after completion) the fresh refresh token minted for it.
+        self._mfa_session: dict | None = None
+        self._mfa_challenge_name: str | None = None
+        self._mfa_refresh_token: str | None = None
+        # reauth MFA: the (validated-by-form) credentials waiting on the code
+        self._mfa_reauth: tuple[dict[str, Any], bool] | None = None
 
     async def async_step_user(self, user_input: dict | None = None) -> FlowResult:
         """Step 1: cloud or local."""
@@ -134,6 +144,12 @@ class AltaControlConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
             try:
                 sites = await self._async_fetch_sites()
+            except AltaMFARequired as err:
+                # second factor on the account: keep the challenge session
+                # and ask for the code; the login finishes in async_step_mfa
+                self._mfa_session = err.mfa_tokens
+                self._mfa_challenge_name = err.challenge_name
+                return await self.async_step_mfa()
             except AltaAuthError:
                 errors["base"] = "invalid_auth"
             except AltaConnectionError:
@@ -212,6 +228,10 @@ class AltaControlConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                         CONF_PASSWORD: self._password,
                     }
                 )
+                if self._mfa_refresh_token:
+                    # an MFA login minted this: setup seeds it into .storage
+                    # so the first renew never asks for a second factor
+                    data[CONF_MFA_REFRESH_TOKEN] = self._mfa_refresh_token
 
             return self.async_create_entry(title=f"{site_name}", data=data)
 
@@ -219,6 +239,100 @@ class AltaControlConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             step_id="site",
             data_schema=_site_schema(self._sites),
         )
+
+    async def async_step_mfa(self, user_input: dict | None = None) -> FlowResult:
+        """Second factor: finish a login Cognito paused for a code."""
+        errors: dict[str, str] = {}
+
+        if user_input is not None:
+            client = None
+            try:
+                client = await self._async_mfa_login(user_input[CONF_MFA_CODE])
+            except AltaMFARequired as err:
+                # expired session re-armed to a fresh challenge inside the
+                # answer path; show it and let the user try again
+                self._mfa_session = err.mfa_tokens
+                self._mfa_challenge_name = err.challenge_name
+                errors["base"] = "invalid_auth"
+            except AltaAuthError as err:
+                if isinstance(err, AltaMFARequired):
+                    self._mfa_session = err.mfa_tokens
+                    self._mfa_challenge_name = err.challenge_name
+                errors["base"] = "invalid_auth"
+            except AltaConnectionError:
+                errors["base"] = "cannot_connect"
+            except Exception:  # noqa: BLE001 - flow should never blow up
+                _LOGGER.exception("unexpected error during mfa verification")
+                errors["base"] = "unknown"
+            else:
+                if self._mfa_reauth is not None:
+                    return await self._async_finish_reauth_mfa()
+                self._mfa_session = None
+                self._mfa_challenge_name = None
+                if not self._sites:
+                    errors["base"] = "no_sites"
+                else:
+                    return await self.async_step_site()
+            finally:
+                closable = getattr(client, "async_close", None)
+                if closable is not None:
+                    await closable()
+
+        return self.async_show_form(
+            step_id="mfa",
+            data_schema=vol.Schema({vol.Required(CONF_MFA_CODE): str}),
+            errors=errors,
+            description_placeholders={
+                "mfa_hint": (
+                    "authenticator app"
+                    if (self._mfa_challenge_name or "SOFTWARE_TOKEN_MFA") == "SOFTWARE_TOKEN_MFA"
+                    else "text message"
+                )
+            },
+        )
+
+    async def _async_mfa_login(self, code: str) -> Any:
+        """Finish the MFA login (and fetch sites in the setup flow); return
+        the throwaway client so the caller closes it."""
+        from .client import build_cloud_client
+
+        email = self._email
+        password = self._password
+        if self._mfa_reauth is not None:
+            user_input, _ = self._mfa_reauth
+            password = user_input[CONF_PASSWORD]
+        client = build_cloud_client(self.hass, email=email, password=password)
+        await client.async_login_with_mfa(
+            code, self._mfa_session or {}, self._mfa_challenge_name or "SOFTWARE_TOKEN_MFA"
+        )
+        self._mfa_refresh_token = client.new_refresh_token or None
+        if self._mfa_reauth is None:
+            self._sites = await client.async_list_sites()
+        return client
+
+    async def _async_finish_reauth_mfa(self) -> FlowResult:
+        """MFA finished during reauth: persist the fresh refresh token for
+        this entry right into .storage, update the password, reload."""
+        entry = self._reauth_entry
+        user_input, is_local = self._mfa_reauth or ({}, False)
+        updates: dict[str, Any] = {CONF_PASSWORD: user_input[CONF_PASSWORD]}
+        if is_local and user_input.get(CONF_USERNAME):
+            updates[CONF_USERNAME] = user_input[CONF_USERNAME]
+        self.hass.config_entries.async_update_entry(entry, data={**entry.data, **updates})
+
+        if self._mfa_refresh_token:
+            store = Store(self.hass, 1, DOMAIN)
+            saved = await store.async_load()
+            if not isinstance(saved, dict):
+                saved = {}
+            saved[entry.entry_id] = self._mfa_refresh_token
+            await store.async_save(saved)
+
+        self._mfa_reauth = None
+        self._mfa_session = None
+        self._mfa_challenge_name = None
+        await self.hass.config_entries.async_reload(entry.entry_id)
+        return self.async_abort(reason="reauth_successful")
 
     async def async_step_reauth(self, entry_data: Mapping[str, Any]) -> FlowResult:
         """Re-prove the credentials after an auth failure post-setup
@@ -248,7 +362,15 @@ class AltaControlConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         if user_input is not None:
             try:
                 await self._async_reauth_login(is_local, user_input)
-            except AltaAuthError:
+            except AltaAuthError as err:
+                if isinstance(err, AltaMFARequired):
+                    # a password with a second factor: hand the challenge
+                    # to the shared mfa step; the answer persists the new
+                    # refresh token straight into .storage (entry id known)
+                    self._mfa_session = err.mfa_tokens
+                    self._mfa_challenge_name = err.challenge_name
+                    self._mfa_reauth = (user_input, is_local)
+                    return await self.async_step_mfa()
                 errors["base"] = "invalid_auth"
             except AltaConnectionError:
                 errors["base"] = "cannot_connect"

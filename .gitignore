@@ -32,3 +32,4 @@ home-assistant.log.*
 
 # Vendored or local-only files
 .local/
+.testenv/

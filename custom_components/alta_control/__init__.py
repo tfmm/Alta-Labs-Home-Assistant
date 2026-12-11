@@ -30,6 +30,7 @@ from .const import (
     CONF_CONTROLLER_TYPE,
     CONF_LED_SELECTS,
     CONF_LOCAL_BASE_URL,
+    CONF_MFA_REFRESH_TOKEN,
     CONF_POLL_INTERVAL,
     CONF_SITE_ID,
     CONF_STATS_INTERVAL,
@@ -176,6 +177,15 @@ class AltaCoordinator(DataUpdateCoordinator[dict]):
         # (patching time.monotonic globally would collide with the event
         # loop's own scheduler)
         self._clock = time.monotonic
+    @property
+    def mqtt_silent_secs(self) -> float | None:
+        """Seconds since the push channel last delivered anything (None
+        if we have never heard from it). The firmware install route gate
+        reads this to send updates through MQTT only while the channel is
+        actually alive; a wedged-but-connected session falls to REST."""
+        if self._mqtt_last_rx is None:
+            return None
+        return self._clock() - self._mqtt_last_rx
 
     def _schedule_refresh(self) -> None:
         """Schedule the next poll, with the phase moved.
@@ -1113,12 +1123,20 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             for k in stale:
                 saved_tokens.pop(k, None)
             await token_store.async_save(saved_tokens)
+        refresh_seed = saved_tokens.get(entry.entry_id) or entry.data.get(
+            CONF_MFA_REFRESH_TOKEN
+        )
         client = build_cloud_client(
             hass,
             email=entry.data[CONF_EMAIL],
             password=entry.data[CONF_PASSWORD],
-            refresh_token=saved_tokens.get(entry.entry_id),
+            refresh_token=refresh_seed,
         )
+        if refresh_seed and not saved_tokens.get(entry.entry_id):
+            # token minted by an MFA login in the config flow: file it for
+            # this entry so renewals never need another code
+            saved_tokens[entry.entry_id] = refresh_seed
+            await token_store.async_save(saved_tokens)
 
     try:
         await client.async_login()

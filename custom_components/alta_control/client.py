@@ -55,6 +55,19 @@ class AltaConnectionError(HomeAssistantError):
     """Could not reach the controller."""
 
 
+class AltaMFARequired(AltaAuthError):
+    """Cognito paused the login for a second factor.
+
+    Carries the challenge session (only the JSON-safe bits) and the challenge
+    name so the config flow can finish the login with the user's code; the
+    completion call is RespondToAuthChallenge, not another SRP round."""
+
+    def __init__(self, message: str, challenge_name: str, mfa_tokens: dict[str, Any]) -> None:
+        super().__init__(message)
+        self.challenge_name = challenge_name
+        self.mfa_tokens = mfa_tokens
+
+
 class AltaClient(Protocol):
     """What the integration needs from a controller. Cloud impl below,
     local controller will implement the same thing."""
@@ -125,6 +138,34 @@ def _normalize_local_base_url(base_url: str) -> str:
     return url
 
 
+def _cognito_idp_call(target: str, body: dict[str, Any]) -> dict[str, Any]:
+    """One raw JSON call to cognito-idp (urllib; no boto3 in our event loop).
+
+    The vendor's app client has no secret, so both flows we use here
+    (REFRESH_TOKEN_AUTH grant and RespondToAuthChallenge) need nothing but
+    ClientId + body. Errors come back as HTTP 4xx with a JSON error name in
+    the body; we surface that text so the caller's auth-error classification
+    (NotAuthorized/expired wording) keeps working."""
+    import urllib.error
+    import urllib.request
+
+    req = urllib.request.Request(
+        f"https://cognito-idp.{USER_POOL_ID.split('_')[0]}.amazonaws.com/",
+        data=json.dumps(body).encode(),
+        headers={
+            "Content-Type": "application/x-amz-json-1.1",
+            "X-Amz-Target": f"AWSCognitoIdentityProviderService.{target}",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            return json.loads(resp.read())
+    except urllib.error.HTTPError as err:
+        detail = err.read().decode("utf-8", "replace")[:200]
+        raise RuntimeError(f"{target} failed: {detail}") from err
+
+
 class _CognitoAuth:
     """Thin async wrapper around pycognito's SRP flow.
 
@@ -149,6 +190,11 @@ class _CognitoAuth:
         # Set True after NotAuthorizedException on refresh. Prevents
         # re-attempting the same broken refresh every poll.
         self._refresh_token_disabled = False
+        # MFA state: challenge captured from the SRP attempt (as
+        # AltaMFARequired) and handed back in once the flow has the code.
+        self.mfa_session: dict[str, Any] | None = None
+        self.mfa_challenge_name: str | None = None
+        self.mfa_code: str | None = None
 
     def set_refresh_token(self, token: str | None) -> None:
         """Seed the persisted refresh token from a previous run. Only
@@ -157,7 +203,22 @@ class _CognitoAuth:
             self._refresh_token = token
 
     async def async_get_token(self, hass: HomeAssistant) -> str:
-        """SRP login (or refresh) and return the id token."""
+        """SRP login (or MFA answer, or refresh) and return the id token."""
+        if self.mfa_session and self.mfa_code:
+            # an armed challenge plus the user's code: the login finishes
+            # with RespondToAuthChallenge, not another SRP round (Cognito
+            # would just re-pause at the same challenge)
+            try:
+                return await hass.async_add_executor_job(self._complete_mfa)
+            except AltaAuthError:
+                raise
+            except Exception as err:
+                if self._is_auth_error(err):
+                    # one attempt per armed session: a wrong or expired
+                    # code needs a fresh SRP round to re-arm
+                    self.mfa_session = None
+                    raise AltaAuthError("mfa verification failed") from err
+                raise AltaConnectionError(f"mfa verification failed: {err}") from err
         try:
             return await hass.async_add_executor_job(self._get_token)
         except Exception as err:
@@ -169,6 +230,7 @@ class _CognitoAuth:
         from pycognito.aws_srp import AWSSRP  # imported here, it's heavy
 
         from pycognito.exceptions import (
+            MFAChallengeException,
             SoftwareTokenMFAChallengeException,
             SMSMFAChallengeException,
         )
@@ -183,9 +245,22 @@ class _CognitoAuth:
         try:
             result = srp.authenticate_user()
         except (SoftwareTokenMFAChallengeException, SMSMFAChallengeException) as err:
-            # we don't do MFA in this integration. old one did, and it was
-            # half broken anyway. if you need MFA this isn't your integration.
-            raise AltaAuthError("MFA required but not supported") from err
+            # Cognito paused at the second factor. Carry the challenge out of
+            # the executor as AltaMFARequired (JSON-safe bits only) so the
+            # config flow can ask for the code and finish the login.
+            tokens: dict[str, Any] = {}
+            if isinstance(err, MFAChallengeException):
+                got = err.get_tokens()
+                if isinstance(got, dict):
+                    tokens = got
+            challenge_name = (tokens or {}).get("ChallengeName") or (
+                "SOFTWARE_TOKEN_MFA"
+                if isinstance(err, SoftwareTokenMFAChallengeException)
+                else "SMS_MFA"
+            )
+            mfa_tokens = {"Session": (tokens or {}).get("Session", "")}
+            self.mfa_challenge = {"challenge_name": challenge_name, "session": mfa_tokens}
+            raise AltaMFARequired("mfa required", challenge_name, mfa_tokens) from err
 
         auth = result.get("AuthenticationResult", {})
         self.id_token = auth.get("IdToken")
@@ -202,6 +277,64 @@ class _CognitoAuth:
         self._refresh_token_disabled = False
         return self.id_token
 
+    def arm_mfa(self, mfa_tokens: dict[str, Any], challenge_name: str) -> None:
+        """Seed the challenge captured by a prior SRP attempt so the code
+        answer can run as its own token grant."""
+        self.mfa_session = mfa_tokens
+        self.mfa_challenge_name = challenge_name
+
+    async def async_login_with_mfa(self, hass: HomeAssistant, code: str) -> str:
+        """Finish a login Cognito paused for a second factor."""
+        self.mfa_code = (code or "").strip()
+        if not self.mfa_code:
+            raise AltaAuthError("empty mfa code")
+        try:
+            return await hass.async_add_executor_job(self._complete_mfa)
+        except AltaAuthError:
+            raise
+        except Exception as err:
+            if self._is_auth_error(err):
+                # one attempt per armed session; a wrong or expired answer
+                # requires a fresh SRP round to re-arm
+                self.mfa_session = None
+                raise AltaAuthError("mfa verification failed") from err
+            raise AltaConnectionError(f"mfa verification failed: {err}") from err
+
+    def _complete_mfa(self) -> str:
+        """Answer the armed MFA challenge with the user's code (raw idp call,
+        same idiom as the refresh grant above)."""
+        challenge_name = self.mfa_challenge_name or "SOFTWARE_TOKEN_MFA"
+        code_key = "SMS_MFA_CODE" if challenge_name == "SMS_MFA" else "SOFTWARE_TOKEN_MFA_CODE"
+        body: dict[str, Any] = {
+            "ChallengeName": challenge_name,
+            "ClientId": CLIENT_ID,
+            "Session": (self.mfa_session or {}).get("Session", ""),
+            "ChallengeResponses": {
+                "USERNAME": self._email,
+                code_key: self.mfa_code,
+            },
+        }
+        result = _cognito_idp_call("RespondToAuthChallenge", body)
+        auth = result.get("AuthenticationResult") or {}
+        id_token = auth.get("IdToken")
+        if not id_token:
+            # a 200 with no tokens means the session expired under us;
+            # the wording keeps this in the auth-error family
+            raise RuntimeError(
+                "respond_to_auth_challenge failed: NotAuthorizedException: session expired"
+            )
+        self.id_token = id_token
+        self.access_token = auth.get("AccessToken") or self.access_token
+        rotated = auth.get("RefreshToken")
+        if rotated:
+            self._refresh_token = rotated
+            self.new_refresh_token = rotated
+        self._refresh_token_disabled = False
+        self.mfa_session = None
+        self.mfa_challenge_name = None
+        self.mfa_code = None
+        return self.id_token
+
     def _renew(self) -> str:
         """Refresh grant, keeping whatever Cognito hands back.
 
@@ -213,30 +346,11 @@ class _CognitoAuth:
         talks to cognito-idp directly and keeps the response's RefreshToken
         when one is issued, so the stored token always tracks the server.
         """
-        import urllib.error
-        import urllib.request
-
-        body = json.dumps({
+        result = _cognito_idp_call("InitiateAuth", {
             "AuthFlow": "REFRESH_TOKEN_AUTH",
             "ClientId": CLIENT_ID,
             "AuthParameters": {"REFRESH_TOKEN": self._refresh_token},
-        }).encode()
-        req = urllib.request.Request(
-            f"https://cognito-idp.{USER_POOL_ID.split('_')[0]}.amazonaws.com/",
-            data=body,
-            headers={
-                "Content-Type": "application/x-amz-json-1.1",
-                "X-Amz-Target": "AWSCognitoIdentityProviderService.InitiateAuth",
-            },
-            method="POST",
-        )
-        try:
-            with urllib.request.urlopen(req, timeout=20) as resp:
-                result = json.loads(resp.read())
-        except urllib.error.HTTPError as err:
-            detail = err.read().decode("utf-8", "replace")[:200]
-            raise RuntimeError(f"refresh grant failed: {detail}") from err
-
+        })
         auth = result.get("AuthenticationResult") or {}
         id_token = auth.get("IdToken")
         if not id_token:
@@ -346,6 +460,16 @@ class AltaCloudClient:
         SRP login by itself), so a restart/entry reload does not rotate a
         perfectly good refresh token with a fresh login."""
         self._token = await self._auth.async_renew(self.hass)
+
+    async def async_login_with_mfa(
+        self, code: str, mfa_tokens: dict[str, Any], challenge_name: str
+    ) -> None:
+        """Finish a login that Cognito paused for a second factor.
+
+        The challenge session comes off the AltaMFARequired raised by the
+        first attempt; the flow asks for the code and completes here."""
+        self._auth.arm_mfa(mfa_tokens, challenge_name)
+        self._token = await self._auth.async_login_with_mfa(self.hass, code)
 
     @property
     def token(self) -> str | None:

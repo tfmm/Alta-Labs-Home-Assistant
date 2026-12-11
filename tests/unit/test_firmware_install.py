@@ -43,13 +43,21 @@ class _RESTClient:
 class _UpdateCoordinator:
     """Enough of AltaCoordinator (and entity lookups) for AltaDeviceUpdate."""
 
-    def __init__(self, mqtt, client, entry_data=None):
+    def __init__(self, mqtt, client, entry_data=None, *, rx=None):
         self.data = {"devices": [DEVICE], "firmware": {"13": "1.2.3"}}
         self.site_id = "site123"
         self.entry = SimpleNamespace(data=entry_data if entry_data is not None else {"email": "user@example.com"})
         self._mqtt = mqtt
         self.client = client
         self.refreshes = 0
+        # push liveness stamp matching the real coordinator's _mqtt_last_rx;
+        # the install route gate reads mqtt_silent_secs
+        self._mqtt_last_rx = rx if rx is not None else 0.0
+        self._clock = lambda: self._mqtt_last_rx + 100.0
+
+    @property
+    def mqtt_silent_secs(self):
+        return self._clock() - self._mqtt_last_rx
 
     async def async_request_refresh(self):
         self.refreshes += 1

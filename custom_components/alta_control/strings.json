@@ -39,6 +39,13 @@
           "username": "Username",
           "password": "Password"
         }
+      },
+      "mfa": {
+        "title": "Two-factor authentication",
+        "description": "Two-factor authentication is enabled for this Alta account. Enter the code from your {mfa_hint}.",
+        "data": {
+          "mfa_code": "Code"
+        }
       }
     },
     "error": {
